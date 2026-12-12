@@ -1,0 +1,7 @@
+Northwind Labs quarterly engineering update.
+
+The platform team at Northwind Labs shipped the new ingestion service on 2026-10-03. Average processing latency fell from 4.2 seconds to 1.1 seconds, and monthly infrastructure cost dropped by $3,400 after moving batch jobs to AWS Lambda.
+
+Priya Raman led the migration together with Daniel Okafor. The team will retire the legacy cron servers by January 15, 2027. Daniel should publish the runbook for on-call engineers before the cutover.
+
+Open risks: the vendor contract with Acme Corp renews in March, and the search index still needs a capacity review. Please send questions to platform-team@northwind.example.

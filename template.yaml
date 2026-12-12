@@ -1,0 +1,199 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless LLM document pipeline. API Gateway + FastAPI (Lambda) starts a
+  Step Functions state machine that chunks a document, summarizes chunks in
+  parallel, merges the summaries, extracts schema-validated JSON and stores the
+  result in DynamoDB.
+
+Parameters:
+  LlmProvider:
+    Type: String
+    Default: mock
+    AllowedValues: [mock, bedrock, anthropic]
+    Description: Which LLM backend the step functions call. "mock" makes no external calls.
+  LlmModel:
+    Type: String
+    Default: ""
+    Description: Model id for the chosen provider (required unless LlmProvider is mock).
+  AnthropicApiKeySecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager ARN holding the Anthropic API key (LlmProvider=anthropic).
+
+Conditions:
+  UseBedrock: !Equals [!Ref LlmProvider, bedrock]
+  UseAnthropicSecret: !Not [!Equals [!Ref AnthropicApiKeySecretArn, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    CodeUri: src/
+    MemorySize: 512
+    Timeout: 60
+    Tracing: Active
+    Environment:
+      Variables:
+        LLM_PROVIDER: !Ref LlmProvider
+        LLM_MODEL: !Ref LlmModel
+        DOCUMENTS_TABLE: !Ref DocumentsTable
+        ANTHROPIC_API_KEY_SECRET_ARN: !Ref AnthropicApiKeySecretArn
+        LOG_LEVEL: INFO
+
+Resources:
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: document_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: document_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---- Pipeline step functions -------------------------------------------
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.steps.validate.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref DocumentsTable }
+
+  SummarizeChunkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.steps.summarize_chunk.handler
+      Timeout: 120
+      Policies:
+        - !If
+          - UseBedrock
+          - Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:Converse]
+                Resource: "*"
+          - !Ref AWS::NoValue
+        - !If
+          - UseAnthropicSecret
+          - AWSSecretsManagerGetSecretValuePolicy: { SecretArn: !Ref AnthropicApiKeySecretArn }
+          - !Ref AWS::NoValue
+
+  ReduceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.steps.reduce.handler
+      Timeout: 120
+      Policies:
+        - !If
+          - UseBedrock
+          - Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:Converse]
+                Resource: "*"
+          - !Ref AWS::NoValue
+        - !If
+          - UseAnthropicSecret
+          - AWSSecretsManagerGetSecretValuePolicy: { SecretArn: !Ref AnthropicApiKeySecretArn }
+          - !Ref AWS::NoValue
+
+  ExtractFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.steps.extract.handler
+      Timeout: 120
+      Policies:
+        - !If
+          - UseBedrock
+          - Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:Converse]
+                Resource: "*"
+          - !Ref AWS::NoValue
+        - !If
+          - UseAnthropicSecret
+          - AWSSecretsManagerGetSecretValuePolicy: { SecretArn: !Ref AnthropicApiKeySecretArn }
+          - !Ref AWS::NoValue
+
+  PersistFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.steps.persist.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref DocumentsTable }
+
+  # ---- Orchestration ----------------------------------------------------
+  PipelineStateMachineLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  PipelineStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachine/pipeline.asl.json
+      DefinitionSubstitutions:
+        ValidateFunctionArn: !GetAtt ValidateFunction.Arn
+        SummarizeChunkFunctionArn: !GetAtt SummarizeChunkFunction.Arn
+        ReduceFunctionArn: !GetAtt ReduceFunction.Arn
+        ExtractFunctionArn: !GetAtt ExtractFunction.Arn
+        PersistFunctionArn: !GetAtt PersistFunction.Arn
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: false
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt PipelineStateMachineLogs.Arn
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref ValidateFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref SummarizeChunkFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ReduceFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ExtractFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref PersistFunction }
+        - Statement:
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  # ---- HTTP API -----------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.api.app.handler
+      Timeout: 15
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref PipelineStateMachine
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref DocumentsTable }
+        - StepFunctionsExecutionPolicy: { StateMachineName: !GetAtt PipelineStateMachine.Name }
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  StateMachineArn:
+    Value: !Ref PipelineStateMachine
+  DocumentsTableName:
+    Value: !Ref DocumentsTable

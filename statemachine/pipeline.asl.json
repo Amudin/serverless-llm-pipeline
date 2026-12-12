@@ -1,0 +1,157 @@
+{
+  "Comment": "Document intelligence pipeline: validate, chunk, summarize each chunk in parallel, reduce, extract structured entities, persist.",
+  "StartAt": "ValidateAndChunk",
+  "States": {
+    "ValidateAndChunk": {
+      "Type": "Task",
+      "Resource": "${ValidateFunctionArn}",
+      "ResultPath": "$.prepared",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RecordFailure"
+        }
+      ],
+      "Next": "SummarizeChunks"
+    },
+    "SummarizeChunks": {
+      "Type": "Map",
+      "ItemsPath": "$.prepared.chunks",
+      "MaxConcurrency": 5,
+      "ItemSelector": {
+        "document_id.$": "$.document_id",
+        "chunk.$": "$$.Map.Item.Value"
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": { "Mode": "INLINE" },
+        "StartAt": "SummarizeChunk",
+        "States": {
+          "SummarizeChunk": {
+            "Type": "Task",
+            "Resource": "${SummarizeChunkFunctionArn}",
+            "Retry": [
+              {
+                "ErrorEquals": ["LLMRateLimitError", "LLMTransientError"],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 4,
+                "BackoffRate": 2.0
+              }
+            ],
+            "End": true
+          }
+        }
+      },
+      "ResultPath": "$.chunk_summaries",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RecordFailure"
+        }
+      ],
+      "Next": "ReduceSummaries"
+    },
+    "ReduceSummaries": {
+      "Type": "Task",
+      "Resource": "${ReduceFunctionArn}",
+      "ResultPath": "$.summary",
+      "Retry": [
+        {
+          "ErrorEquals": ["LLMRateLimitError", "LLMTransientError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 4,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RecordFailure"
+        }
+      ],
+      "Next": "ExtractEntities"
+    },
+    "ExtractEntities": {
+      "Type": "Task",
+      "Resource": "${ExtractFunctionArn}",
+      "ResultPath": "$.extraction",
+      "Retry": [
+        {
+          "ErrorEquals": ["LLMOutputError"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.0
+        },
+        {
+          "ErrorEquals": ["LLMRateLimitError", "LLMTransientError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 4,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RecordFailure"
+        }
+      ],
+      "Next": "QualityGate"
+    },
+    "QualityGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.extraction.confidence",
+          "NumericLessThan": 0.5,
+          "Next": "FlagForReview"
+        }
+      ],
+      "Default": "MarkCompleted"
+    },
+    "FlagForReview": {
+      "Type": "Pass",
+      "Result": "NEEDS_REVIEW",
+      "ResultPath": "$.final_status",
+      "Next": "PersistResult"
+    },
+    "MarkCompleted": {
+      "Type": "Pass",
+      "Result": "COMPLETED",
+      "ResultPath": "$.final_status",
+      "Next": "PersistResult"
+    },
+    "PersistResult": {
+      "Type": "Task",
+      "Resource": "${PersistFunctionArn}",
+      "ResultPath": "$.persisted",
+      "End": true
+    },
+    "RecordFailure": {
+      "Type": "Task",
+      "Resource": "${PersistFunctionArn}",
+      "Parameters": {
+        "document_id.$": "$.document_id",
+        "final_status": "FAILED",
+        "error.$": "$.error"
+      },
+      "ResultPath": "$.persisted",
+      "Next": "PipelineFailed"
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineFailed",
+      "Cause": "A pipeline step failed after retries. See the document record for details."
+    }
+  }
+}

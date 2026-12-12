@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "serverless-llm-pipeline"
+abstract: "Document processing pipeline on AWS Lambda and Step Functions with FastAPI and LLM extraction."
+type: software
+authors:
+  - family-names: "Numeri"
+    given-names: "Amudin"
+repository-code: "https://github.com/Amudin/serverless-llm-pipeline"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-12"

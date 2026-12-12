@@ -1,0 +1,9 @@
+{
+  "body": "{\"title\": \"Quarterly update\", \"text\": \"Northwind Labs shipped the new ingestion service on 2026-10-03. Priya Raman will publish the runbook.\"}",
+  "resource": "/documents",
+  "path": "/documents",
+  "httpMethod": "POST",
+  "headers": { "content-type": "application/json" },
+  "requestContext": { "resourcePath": "/documents", "httpMethod": "POST", "stage": "Prod" },
+  "isBase64Encoded": false
+}

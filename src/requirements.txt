@@ -1,0 +1,4 @@
+# Packaged into the Lambda functions by `sam build`. boto3 is provided by the Lambda runtime.
+fastapi>=0.110
+mangum>=0.17
+pydantic>=2.6
